@@ -3,6 +3,7 @@ import asyncio
 import aiohttp
 import re
 import sqlite3
+import json
 import logging
 import urllib.parse
 from datetime import datetime, timezone, timedelta
@@ -54,6 +55,23 @@ REVIEW_MILESTONE_MIN_REVIEWS = int(os.getenv("REVIEW_MILESTONE_MIN_REVIEWS", "90
 # Push the watchlist to the club website after syncs/announcements (optional)
 WEBSITE_PUSH_URL = os.getenv("WEBSITE_PUSH_URL", "")
 WEBSITE_PUSH_KEY = os.getenv("WEBSITE_PUSH_KEY", "")
+
+# "New to try" on the club site: recently released PC games with multiplayer,
+# co-op or MMO modes. A game qualifies with enough pre-release hype OR enough
+# ratings, which keeps out the long tail of tiny releases.
+RECENT_MP_DAYS = int(os.getenv("RECENT_MP_DAYS", "180"))
+RECENT_MP_MIN_HYPES = int(os.getenv("RECENT_MP_MIN_HYPES", "10"))
+RECENT_MP_MIN_RATINGS = int(os.getenv("RECENT_MP_MIN_RATINGS", "5"))
+RECENT_MP_MAX = int(os.getenv("RECENT_MP_MAX", "60"))
+# IGDB game_modes ids -> label shown on the site
+GAME_MODE_LABELS = {3: "Co-op", 2: "Multiplayer", 5: "MMO", 6: "Battle royale", 4: "Split screen"}
+
+# LAN activity: during a club event (dates from the website), sample what the
+# RSVP'd attendees are playing every LAN_SAMPLE_MINUTES and send per-game
+# totals to the site. Needs the Presence and Server Members intents.
+LAN_TRACKING = os.getenv("LAN_TRACKING", "1") not in ("0", "false", "False", "")
+LAN_SAMPLE_MINUTES = 5
+LAN_PUSH_EVERY_SAMPLES = 3       # push running totals every 15 minutes
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +162,41 @@ def init_db():
             game_key    TEXT NOT NULL,   -- '*' for all launches, else 'igdb:<id>' / 'steam:<id>'
             game_name   TEXT,
             PRIMARY KEY (user_id, game_key)
+        )
+    """)
+    # Recent multiplayer/co-op releases for the club site (replaced on each successful fetch)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS recent_multiplayer (
+            igdb_id      INTEGER PRIMARY KEY,
+            name         TEXT NOT NULL,
+            release_ts   INTEGER NOT NULL,
+            modes        TEXT,            -- comma-separated labels
+            image_url    TEXT,
+            url          TEXT,
+            steam_app_id TEXT,
+            popularity   INTEGER DEFAULT 0
+        )
+    """)
+    # LAN activity samples: one row per attendee per game per sample during an
+    # event. Raw rows are deleted once the event's final totals are sent.
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS lan_samples (
+            event_id    INTEGER NOT NULL,
+            sample_ts   INTEGER NOT NULL,
+            user_id     TEXT NOT NULL,
+            game        TEXT NOT NULL,
+            PRIMARY KEY (event_id, sample_ts, user_id, game)
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS lan_events (
+            event_id     INTEGER PRIMARY KEY,
+            samples      INTEGER DEFAULT 0,   -- sample rounds taken
+            title        TEXT,
+            start_ts     INTEGER,
+            end_ts       INTEGER,
+            totals       TEXT,                -- JSON totals, kept after raw rows are deleted
+            finalized_at INTEGER
         )
     """)
     # Untracked new releases already shouted out for hitting Overwhelmingly Positive
@@ -892,6 +945,88 @@ async def fetch_high_profile_upcoming(session: aiohttp.ClientSession) -> list[di
     return await igdb_query(session, "games", body)
 
 
+async def fetch_recent_multiplayer(session: aiohttp.ClientSession) -> list[dict] | None:
+    """Popular PC multiplayer/co-op/MMO games released in the last RECENT_MP_DAYS.
+
+    Returns None when IGDB fails, so the caller keeps the previous list.
+    """
+    now = int(datetime.now(timezone.utc).timestamp())
+    start = now - RECENT_MP_DAYS * 86400
+    base_where = (f"first_release_date >= {start} & first_release_date <= {now} "
+                  f"& platforms = (6) & game_modes = (2,3,5) "
+                  f"& (hypes >= {RECENT_MP_MIN_HYPES} | total_rating_count >= {RECENT_MP_MIN_RATINGS})")
+    fields = "fields id,name,first_release_date,game_modes,cover.image_id,url,hypes,total_rating_count;"
+    rows = None
+    # Main games, remakes, remasters and standalone expansions only (no DLC,
+    # bundles or editions). Fall back to the plain filter if IGDB rejects it.
+    for where in (base_where + " & game_type = (0,4,8,9,10) & version_parent = null", base_where):
+        try:
+            res = await igdb_query(session, "games", f"{fields} where {where}; sort first_release_date desc; limit 300;")
+        except Exception as exc:
+            log.warning("IGDB recent multiplayer query failed: %s", exc)
+            continue
+        if isinstance(res, list):
+            rows = res
+            break
+        log.warning("IGDB rejected recent multiplayer query: %s", res)
+    if rows is None:
+        return None
+
+    games = []
+    for r in rows:
+        if not (r.get("id") and r.get("name") and r.get("first_release_date")):
+            continue
+        modes = [label for mid, label in GAME_MODE_LABELS.items() if mid in (r.get("game_modes") or [])]
+        cover = (r.get("cover") or {}).get("image_id")
+        games.append({
+            "igdb_id": r["id"], "name": r["name"], "release_ts": int(r["first_release_date"]),
+            "modes": modes,
+            "image_url": f"https://images.igdb.com/igdb/image/upload/t_cover_small/{cover}.jpg" if cover else None,
+            "url": r.get("url"),
+            "popularity": int(r.get("hypes") or 0) + int(r.get("total_rating_count") or 0),
+        })
+    games.sort(key=lambda g: g["popularity"], reverse=True)
+    games = games[:RECENT_MP_MAX]
+
+    if games:
+        ids = ",".join(str(g["igdb_id"]) for g in games)
+        try:
+            ext = await igdb_query(session, "external_games",
+                                   f"fields game,uid; where game=({ids}) & external_game_source=1; limit 500;")
+        except Exception:
+            ext = []
+        if not isinstance(ext, list):
+            ext = []
+        steam = {r["game"]: str(r["uid"]) for r in ext if r.get("game") and r.get("uid")}
+        for g in games:
+            g["steam_app_id"] = steam.get(g["igdb_id"])
+    return games
+
+
+def save_recent_multiplayer(games: list[dict]):
+    con = sqlite3.connect(DB_PATH)
+    con.execute("DELETE FROM recent_multiplayer")
+    con.executemany(
+        "INSERT OR REPLACE INTO recent_multiplayer (igdb_id, name, release_ts, modes, image_url, url, steam_app_id, popularity) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [(g["igdb_id"], g["name"], g["release_ts"], ",".join(g["modes"]), g["image_url"], g["url"],
+          g.get("steam_app_id"), g["popularity"]) for g in games],
+    )
+    con.commit()
+    con.close()
+
+
+def get_recent_multiplayer() -> list[dict]:
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute(
+        "SELECT name, release_ts, modes, image_url, url, steam_app_id, popularity FROM recent_multiplayer "
+        "ORDER BY release_ts DESC"
+    ).fetchall()
+    con.close()
+    return [{"name": r[0], "release_ts": r[1], "modes": [m for m in (r[2] or "").split(",") if m],
+             "image_url": r[3], "url": r[4], "steam_app_id": r[5], "popularity": r[6]} for r in rows]
+
+
 async def fetch_steam_wishlist_games(session: aiohttp.ClientSession) -> list[dict]:
     """Fetch Steam's most wishlisted upcoming games via the search API."""
     from bs4 import BeautifulSoup
@@ -1036,6 +1171,10 @@ async def fetch_steam_popular_new_releases(session: aiohttp.ClientSession, max_p
 # ---------------------------------------------------------------------------
 
 intents = discord.Intents.default()
+# Presence + members (privileged, enabled in the Developer Portal) let the bot
+# see what RSVP'd attendees are playing during a club LAN.
+intents.presences = True
+intents.members = True
 bot = commands.Bot(command_prefix="/", intents=intents)
 _announce_lock = asyncio.Lock()
 tree = bot.tree
@@ -1051,6 +1190,8 @@ async def on_ready():
     refresh_unlock_times.start()
     launch_monitor.start()
     review_monitor.start()
+    if not lan_tracker.is_running():
+        lan_tracker.start()
     asyncio.create_task(_startup_check())
 
 
@@ -1071,6 +1212,7 @@ async def slash_help(interaction: discord.Interaction):
     embed.add_field(name="/setchannel", value="Set the channel where announcements are posted. *(Requires Manage Channels)*", inline=False)
     embed.add_field(name="/syncgames", value="Manually pull the latest high-profile games from IGDB + Steam. *(Requires Manage Server)*", inline=False)
     embed.add_field(name="/testannounce", value="Preview what a launch announcement looks like. *(Requires Manage Server)*", inline=False)
+    embed.add_field(name="/lanstatus", value="Check game tracking for the current or next club LAN. *(Requires Manage Server)*", inline=False)
     embed.set_footer(text="🔥 = IGDB high-profile  |  📌 = manually added  |  🎮 = Steam wishlisted")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -1266,6 +1408,35 @@ async def slash_syncgames(interaction: discord.Interaction):
     count = await _sync_high_profile()
     await push_watchlist_to_website()
     await interaction.followup.send(f"Done. {count} game(s) now tracked.")
+
+
+@tree.command(name="lanstatus", description="Check LAN game tracking for the current or next club event")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def slash_lanstatus(interaction: discord.Interaction):
+    if not (LAN_TRACKING and _site_base_url() and WEBSITE_PUSH_KEY):
+        await interaction.response.send_message("LAN tracking is off (needs WEBSITE_PUSH_URL and WEBSITE_PUSH_KEY).", ephemeral=True)
+        return
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    running = [e for e in _lan_events_cache if e["start"] <= now_ts < e["end"]]
+    upcoming = sorted((e for e in _lan_events_cache if e["start"] > now_ts), key=lambda e: e["start"])
+    if running:
+        e = running[0]
+        visible, plays = current_attendee_games(e["attendee_ids"])
+        games = lan_totals(e["id"])[:5]
+        lines = [f"**{e['title']}** is running, ends <t:{e['end']}:R>.",
+                 f"Attendees visible to the bot: {visible} of {len(e['attendee_ids'])}. Playing right now: {len({u for u, _ in plays})}."]
+        if games:
+            lines.append("Top games so far: " + ", ".join(f"{g['name']} ({g['players']})" for g in games))
+        else:
+            lines.append("No games recorded yet.")
+    elif upcoming:
+        e = upcoming[0]
+        lines = [f"Next: **{e['title']}** <t:{e['start']}:R>. Tracking starts automatically for its {len(e['attendee_ids'])} confirmed attendee(s)."]
+    else:
+        lines = ["No club event in the next 7 days."]
+    if not (bot.intents.presences and bot.intents.members):
+        lines.append("Warning: Presence and Server Members intents are off, so the bot can't see games.")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
 @tree.error
@@ -1697,7 +1868,7 @@ def _build_site_payload() -> dict:
                     "xbox_url": candidates[6], "nsw_url": candidates[7],
                     "web_url": candidates[8]}
 
-    return {"featured": featured, "upcoming": upcoming}
+    return {"featured": featured, "upcoming": upcoming, "recent_multiplayer": get_recent_multiplayer()}
 
 
 async def push_watchlist_to_website():
@@ -1719,6 +1890,179 @@ async def push_watchlist_to_website():
                     log.warning("Website push failed: HTTP %s", resp.status)
     except Exception as exc:
         log.warning("Website push failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# LAN activity: what RSVP'd attendees play during a club event
+# ---------------------------------------------------------------------------
+# The site lists events in the tracking window with the Discord IDs of
+# confirmed attendees. While an event runs, the bot samples those members'
+# "Playing" status every LAN_SAMPLE_MINUTES. Only game names are recorded, and
+# only per-game totals (players, minutes) are sent to the site. Raw samples are
+# deleted once the event's final totals are delivered.
+
+_lan_events_cache: list[dict] = []
+_lan_events_fetched: int = 0
+
+
+def _site_base_url() -> str:
+    """scheme://host of the club site, derived from WEBSITE_PUSH_URL."""
+    u = urllib.parse.urlsplit(WEBSITE_PUSH_URL)
+    return f"{u.scheme}://{u.netloc}" if u.scheme and u.netloc else ""
+
+
+async def fetch_lan_events(session: aiohttp.ClientSession) -> list[dict] | None:
+    base = _site_base_url()
+    if not (base and WEBSITE_PUSH_KEY):
+        return None
+    try:
+        async with session.get(f"{base}/api/bot/events", headers={"X-Api-Key": WEBSITE_PUSH_KEY},
+                               timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            if resp.status != 200:
+                log.warning("LAN events fetch failed: HTTP %s", resp.status)
+                return None
+            data = await resp.json()
+    except Exception as exc:
+        log.warning("LAN events fetch failed: %s", exc)
+        return None
+    events = []
+    for e in data.get("events", []) if isinstance(data, dict) else []:
+        try:
+            events.append({"id": int(e["id"]), "title": str(e.get("title") or ""),
+                           "start": int(e["start"]), "end": int(e["end"]),
+                           "attendee_ids": {str(i) for i in e.get("attendee_ids") or []}})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return events
+
+
+def remember_lan_events(events: list[dict]):
+    """Keep each event's window locally so it can be finalized even if the site drops it."""
+    con = sqlite3.connect(DB_PATH)
+    for e in events:
+        con.execute(
+            "INSERT INTO lan_events (event_id, title, start_ts, end_ts) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(event_id) DO UPDATE SET title=excluded.title, start_ts=excluded.start_ts, "
+            "end_ts=excluded.end_ts WHERE finalized_at IS NULL",
+            (e["id"], e["title"], e["start"], e["end"]),
+        )
+    con.commit()
+    con.close()
+
+
+def current_attendee_games(attendee_ids: set[str]) -> tuple[int, list[tuple[str, str]]]:
+    """(attendees visible to the bot, [(user_id, game)]) for attendees playing right now."""
+    found: dict[str, set[str]] = {}
+    for guild in bot.guilds:
+        for uid in attendee_ids:
+            if uid in found or not uid.isdigit():
+                continue
+            member = guild.get_member(int(uid))
+            if member is None or member.bot:
+                continue
+            found[uid] = {a.name.strip()[:120] for a in member.activities
+                          if a.type == discord.ActivityType.playing and (getattr(a, "name", None) or "").strip()}
+    return len(found), [(uid, game) for uid, games in found.items() for game in games]
+
+
+def record_lan_sample(event_id: int, sample_ts: int, plays: list[tuple[str, str]]) -> int:
+    """Store one sample round; returns how many rounds this event now has."""
+    con = sqlite3.connect(DB_PATH)
+    con.executemany("INSERT OR IGNORE INTO lan_samples (event_id, sample_ts, user_id, game) VALUES (?, ?, ?, ?)",
+                    [(event_id, sample_ts, uid, game) for uid, game in plays])
+    con.execute("INSERT INTO lan_events (event_id, samples) VALUES (?, 1) "
+                "ON CONFLICT(event_id) DO UPDATE SET samples = samples + 1", (event_id,))
+    n = con.execute("SELECT samples FROM lan_events WHERE event_id=?", (event_id,)).fetchone()[0]
+    con.commit()
+    con.close()
+    return n
+
+
+def lan_totals(event_id: int) -> list[dict]:
+    """Per game: distinct attendees seen playing, and minutes with at least one of them playing."""
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute(
+        "SELECT game, COUNT(DISTINCT user_id), COUNT(DISTINCT sample_ts) FROM lan_samples "
+        "WHERE event_id=? GROUP BY game", (event_id,)
+    ).fetchall()
+    con.close()
+    games = [{"name": g, "players": p, "minutes": n * LAN_SAMPLE_MINUTES} for g, p, n in rows]
+    games.sort(key=lambda g: (-g["players"], -g["minutes"], g["name"].lower()))
+    return games
+
+
+async def push_lan_activity(session: aiohttp.ClientSession, event_id: int, games: list[dict]) -> bool:
+    base = _site_base_url()
+    if not (base and WEBSITE_PUSH_KEY):
+        return False
+    try:
+        async with session.post(f"{base}/api/lan-activity", json={"event_id": event_id, "games": games},
+                                headers={"X-Api-Key": WEBSITE_PUSH_KEY},
+                                timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            if resp.status == 200:
+                log.info("Pushed LAN activity for event %s (%d games)", event_id, len(games))
+                return True
+            log.warning("LAN activity push failed: HTTP %s", resp.status)
+    except Exception as exc:
+        log.warning("LAN activity push failed: %s", exc)
+    return False
+
+
+async def finalize_ended_lan_events(session: aiohttp.ClientSession, now_ts: int):
+    """Send final totals for events that have ended, then drop their raw samples."""
+    con = sqlite3.connect(DB_PATH)
+    ended = [r[0] for r in con.execute(
+        "SELECT event_id FROM lan_events WHERE finalized_at IS NULL AND end_ts IS NOT NULL AND end_ts <= ?",
+        (now_ts,)).fetchall()]
+    con.close()
+    for event_id in ended:
+        games = lan_totals(event_id)
+        if games and not await push_lan_activity(session, event_id, games):
+            continue   # try again next round
+        con = sqlite3.connect(DB_PATH)
+        con.execute("UPDATE lan_events SET totals=?, finalized_at=? WHERE event_id=?",
+                    (json.dumps(games), now_ts, event_id))
+        con.execute("DELETE FROM lan_samples WHERE event_id=?", (event_id,))
+        con.commit()
+        con.close()
+        log.info("Finalized LAN activity for event %s (%d games)", event_id, len(games))
+
+
+@tasks.loop(minutes=LAN_SAMPLE_MINUTES)
+async def lan_tracker():
+    global _lan_events_cache, _lan_events_fetched
+    if not (LAN_TRACKING and _site_base_url() and WEBSITE_PUSH_KEY):
+        return
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    try:
+        async with aiohttp.ClientSession() as session:
+            running = any(e["start"] <= now_ts < e["end"] for e in _lan_events_cache)
+            # refresh more often during an event so late RSVPs are counted
+            if now_ts - _lan_events_fetched >= (15 if running else 30) * 60:
+                events = await fetch_lan_events(session)
+                if events is not None:
+                    _lan_events_cache, _lan_events_fetched = events, now_ts
+                    remember_lan_events(events)
+            for e in _lan_events_cache:
+                if not (e["start"] <= now_ts < e["end"]):
+                    continue
+                visible, plays = current_attendee_games(e["attendee_ids"])
+                rounds = record_lan_sample(e["id"], now_ts, plays)
+                if rounds == 1:
+                    log.info("LAN tracking started for %s: %d of %d attendees visible",
+                             e["title"], visible, len(e["attendee_ids"]))
+                if rounds % LAN_PUSH_EVERY_SAMPLES == 0:
+                    games = lan_totals(e["id"])
+                    if games:
+                        await push_lan_activity(session, e["id"], games)
+            await finalize_ended_lan_events(session, now_ts)
+    except Exception:
+        log.exception("LAN tracker round failed")
+
+
+@lan_tracker.before_loop
+async def before_lan_tracker():
+    await bot.wait_until_ready()
 
 
 async def _sync_high_profile() -> int:
@@ -1791,6 +2135,13 @@ async def _sync_high_profile() -> int:
                 old = datetime.fromtimestamp(igdb_ts, tz=timezone.utc).strftime('%b %d') if igdb_ts else "TBA"
                 new = datetime.fromtimestamp(steam_ts, tz=timezone.utc).strftime('%b %d, %Y')
                 log.info("Corrected release date for %s: %s → %s (Steam)", name, old, new)
+
+        # Recent multiplayer/co-op releases for the club site's "New to try"
+        if WEBSITE_PUSH_URL:
+            recent = await fetch_recent_multiplayer(session)
+            if recent:
+                save_recent_multiplayer(recent)
+                log.info("Saved %d recent multiplayer/co-op releases", len(recent))
 
     for note in reconcile_duplicates():
         log.info(note)
