@@ -43,6 +43,131 @@ def date_only_ts(ts: int | None) -> int | None:
     local = datetime(day.year, day.month, day.day, DATE_ONLY_ANNOUNCE_HOUR_ET, tzinfo=EASTERN)
     return int(local.timestamp())
 
+
+# How exact a stored release date is. "day" is a real launch date. The others
+# are placeholders (IGDB files a "2026" release as Dec 31, 2026), so they are
+# stored at the END of their period: the watch list then sorts a year-only
+# game after every dated game that year, and the launch announcer ignores
+# them. NULL means a row from before precision was tracked; treat it as "day".
+PRECISION_RANK = {"year": 0, "quarter": 1, "month": 2, "day": 3}
+_IGDB_DATE_FORMATS = {
+    "YYYYMMMMDD": "day", "YYYYMMMM": "month", "YYYY": "year",
+    "YYYYQ1": "quarter", "YYYYQ2": "quarter", "YYYYQ3": "quarter", "YYYYQ4": "quarter",
+    "TBD": "year",
+}
+# Deprecated release_dates.category ids, same order as the formats above
+_IGDB_DATE_CATEGORIES = {0: "day", 1: "month", 2: "year", 3: "quarter", 4: "quarter",
+                         5: "quarter", 6: "quarter", 7: "year"}
+
+
+def is_exact(precision: str | None) -> bool:
+    return precision in (None, "day")
+
+
+def period_end_ts(ts: int, precision: str | None) -> int:
+    """8am Eastern on the last day of the period `ts` falls in.
+
+    A "day" (or unknown) precision just gets the usual date-only shift.
+    """
+    if is_exact(precision):
+        return date_only_ts(ts)
+    d = datetime.fromtimestamp(ts, tz=timezone.utc)
+    if precision == "year":
+        last_month = 12
+    elif precision == "quarter":
+        last_month = ((d.month - 1) // 3 + 1) * 3
+    else:
+        last_month = d.month
+    nxt = datetime(d.year + (last_month == 12), last_month % 12 + 1, 1, tzinfo=timezone.utc)
+    return date_only_ts(int((nxt - timedelta(days=1)).timestamp()))
+
+
+def igdb_release(game: dict) -> tuple[int | None, str | None]:
+    """(release_ts, precision) for an IGDB game row.
+
+    Needs first_release_date and, for the precision, release_dates.date plus
+    release_dates.date_format.format (or the older release_dates.category);
+    release_dates.human ("2027", "Q1 2027", "Mar 18, 2027") is the backup.
+    Rows without release_dates keep the old behaviour: an exact day.
+    """
+    first = game.get("first_release_date")
+    if not first:
+        return None, None
+    dates = [r for r in (game.get("release_dates") or []) if isinstance(r, dict)]
+    earliest = [r for r in dates if r.get("date") == first] or dates
+    best = None
+    for r in earliest:
+        fmt = r.get("date_format")
+        prec = _IGDB_DATE_FORMATS.get(fmt.get("format")) if isinstance(fmt, dict) else None
+        if prec is None and isinstance(r.get("category"), int):
+            prec = _IGDB_DATE_CATEGORIES.get(r["category"])
+        if prec is None and r.get("human"):
+            prec = parse_store_date(r["human"])[1]
+        if prec and (best is None or PRECISION_RANK[prec] > PRECISION_RANK[best]):
+            best = prec
+    best = best or "day"
+    return period_end_ts(int(first), best), best
+
+
+_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], start=1)}
+
+
+def parse_store_date(text: str | None) -> tuple[int | None, str | None]:
+    """(release_ts, precision) from a Steam date string.
+
+    "Mar 18, 2027" is exact; "March 2027", "Q1 2027" and "2027" (or "Early
+    2027") keep only what they say. "Coming soon" / "To be announced" give
+    (None, None).
+    """
+    from dateutil import parser as dateparser
+    text = (text or "").strip()
+    if not text:
+        return None, None
+    year_m = re.search(r"\b(19|20)\d{2}\b", text)
+    if not year_m:
+        return None, None
+    year = int(year_m.group(0))
+    q = re.search(r"\bQ([1-4])\b", text, re.I)
+    if q:
+        return period_end_ts(int(datetime(year, int(q.group(1)) * 3, 1, tzinfo=timezone.utc).timestamp()),
+                             "quarter"), "quarter"
+    try:
+        # Parse twice with different defaults: a field that changes with the
+        # default wasn't in the text.
+        a = dateparser.parse(text, default=datetime(2000, 1, 1))
+        b = dateparser.parse(text, default=datetime(2000, 2, 2))
+    except (ValueError, OverflowError):
+        a = b = None
+    if a and b and a.year == year:
+        if a.month == b.month and a.day == b.day:
+            return date_only_ts(int(a.replace(tzinfo=timezone.utc).timestamp())), "day"
+        if a.month == b.month:
+            return period_end_ts(int(a.replace(tzinfo=timezone.utc).timestamp()), "month"), "month"
+    word = re.match(r"([A-Za-z]{3})", text)
+    if word and word.group(1).lower() in _MONTHS and not re.search(r"\d{1,2},", text):
+        month = _MONTHS[word.group(1).lower()]
+        return period_end_ts(int(datetime(year, month, 1, tzinfo=timezone.utc).timestamp()), "month"), "month"
+    return period_end_ts(int(datetime(year, 1, 1, tzinfo=timezone.utc).timestamp()), "year"), "year"
+
+
+def release_label(release_ts: int | None, precision: str | None) -> str:
+    """Release date as shown on the watch list: the year alone when the exact day isn't known."""
+    if not release_ts:
+        return "TBA"
+    dt = datetime.fromtimestamp(release_ts, tz=timezone.utc)
+    if not is_exact(precision):
+        return str(dt.year)
+    # plain UTC calendar date: matches the store listing instead of shifting
+    # a day for viewers behind UTC
+    return dt.strftime("%b %d, %Y")
+
+
+def watch_sort_key(g: dict):
+    """Soonest first; a placeholder date sorts after an exact date on the same day; TBA last."""
+    ts = g.get("release_ts")
+    return (ts if ts else float("inf"), 0 if is_exact(g.get("date_precision")) else 1)
+
 # Untracked games that hit Overwhelmingly Positive within this many days of
 # release get a "sleeper hit" shout-out
 SLEEPER_HIT_WINDOW_DAYS = int(os.getenv("SLEEPER_HIT_WINDOW_DAYS", "30"))
@@ -121,11 +246,15 @@ def init_db():
         con.execute("ALTER TABLE watched_games ADD COLUMN web_url TEXT")
     if "review_notified" not in cols:
         con.execute("ALTER TABLE watched_games ADD COLUMN review_notified INTEGER DEFAULT 0")
+    if "date_precision" not in cols:
+        con.execute("ALTER TABLE watched_games ADD COLUMN date_precision TEXT")
     steam_cols = [r[1] for r in con.execute("PRAGMA table_info(steam_games)").fetchall()]
     if "announced_at" not in steam_cols:
         con.execute("ALTER TABLE steam_games ADD COLUMN announced_at INTEGER")
     if "review_notified" not in steam_cols:
         con.execute("ALTER TABLE steam_games ADD COLUMN review_notified INTEGER DEFAULT 0")
+    if "date_precision" not in steam_cols:
+        con.execute("ALTER TABLE steam_games ADD COLUMN date_precision TEXT")
     con.execute("""
         CREATE TABLE IF NOT EXISTS config (
             guild_id    TEXT PRIMARY KEY,
@@ -265,14 +394,15 @@ def set_channel(guild_id: int, channel_id: int):
     con.close()
 
 
-def upsert_game(igdb_id: int, name: str, release_ts: int | None, manual: bool = False, image_url: str | None = None, source: str = "igdb", steam_app_id: str | None = None, platforms: str | None = None, ps_url: str | None = None, xbox_url: str | None = None, nsw_url: str | None = None, web_url: str | None = None):
+def upsert_game(igdb_id: int, name: str, release_ts: int | None, manual: bool = False, image_url: str | None = None, source: str = "igdb", steam_app_id: str | None = None, platforms: str | None = None, ps_url: str | None = None, xbox_url: str | None = None, nsw_url: str | None = None, web_url: str | None = None, date_precision: str | None = None):
     con = sqlite3.connect(DB_PATH)
     con.execute("""
-        INSERT INTO watched_games (igdb_id, name, release_ts, manual, image_url, source, steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        INSERT INTO watched_games (igdb_id, name, release_ts, manual, image_url, source, steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url, date_precision)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(igdb_id) DO UPDATE SET
             name=excluded.name,
             release_ts=excluded.release_ts,
+            date_precision=excluded.date_precision,
             manual=MAX(manual, excluded.manual),
             image_url=COALESCE(excluded.image_url, image_url),
             source=CASE WHEN excluded.source != 'igdb' AND source = 'igdb' THEN 'both'
@@ -284,7 +414,7 @@ def upsert_game(igdb_id: int, name: str, release_ts: int | None, manual: bool = 
             xbox_url=COALESCE(excluded.xbox_url, xbox_url),
             nsw_url=COALESCE(excluded.nsw_url, nsw_url),
             web_url=COALESCE(excluded.web_url, web_url)
-    """, (igdb_id, name, release_ts, int(manual), image_url, source, steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url))
+    """, (igdb_id, name, release_ts, int(manual), image_url, source, steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url, date_precision))
     con.commit()
     con.close()
 
@@ -296,18 +426,26 @@ def remove_game(igdb_id: int):
     con.close()
 
 
+# Still on the watch list: no date yet, a date still ahead, or only a
+# placeholder date (a game filed as "2026" hasn't launched just because the
+# year ran out; the daily IGDB refresh moves it once a real date exists).
+UPCOMING_SQL = "(release_ts IS NULL OR release_ts > ? OR COALESCE(date_precision, 'day') != 'day')"
+# Only rows with a real launch day may be announced
+EXACT_SQL = "COALESCE(date_precision, 'day') = 'day'"
+
+
 def get_watchlist() -> list[dict]:
     now = int(datetime.now(timezone.utc).timestamp())
     con = sqlite3.connect(DB_PATH)
     rows = con.execute(
-        "SELECT igdb_id, name, release_ts, manual, steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url FROM watched_games "
-        "WHERE announced=0 AND (release_ts IS NULL OR release_ts > ?) ORDER BY release_ts",
+        "SELECT igdb_id, name, release_ts, manual, steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url, date_precision "
+        f"FROM watched_games WHERE announced=0 AND {UPCOMING_SQL} ORDER BY release_ts",
         (now,)
     ).fetchall()
     con.close()
     return [{"igdb_id": r[0], "name": r[1], "release_ts": r[2], "manual": bool(r[3]),
              "steam_app_id": r[4], "platforms": r[5], "ps_url": r[6], "xbox_url": r[7],
-             "nsw_url": r[8], "web_url": r[9]} for r in rows]
+             "nsw_url": r[8], "web_url": r[9], "date_precision": r[10]} for r in rows]
 
 
 def get_unannounced_launching_today() -> list[dict]:
@@ -317,7 +455,7 @@ def get_unannounced_launching_today() -> list[dict]:
     con = sqlite3.connect(DB_PATH)
     rows = con.execute(
         "SELECT igdb_id, name, release_ts, image_url, steam_app_id, ps_url, xbox_url, nsw_url, web_url "
-        "FROM watched_games WHERE announced=0 AND release_ts>=? AND release_ts<? AND release_ts<=?",
+        f"FROM watched_games WHERE announced=0 AND {EXACT_SQL} AND release_ts>=? AND release_ts<? AND release_ts<=?",
         (start, end, int(now.timestamp()))
     ).fetchall()
     con.close()
@@ -337,11 +475,12 @@ def get_overdue_unannounced() -> list[dict]:
     con = sqlite3.connect(DB_PATH)
     igdb_rows = con.execute(
         "SELECT igdb_id, name, release_ts, image_url, steam_app_id, ps_url, xbox_url, nsw_url, web_url "
-        "FROM watched_games WHERE announced=0 AND release_ts<? AND release_ts>=?",
+        f"FROM watched_games WHERE announced=0 AND {EXACT_SQL} AND release_ts<? AND release_ts>=?",
         (now, cutoff)
     ).fetchall()
     steam_rows = con.execute(
-        "SELECT steam_id, name, release_ts, image_url FROM steam_games WHERE announced=0 AND release_ts<? AND release_ts>=?",
+        f"SELECT steam_id, name, release_ts, image_url FROM steam_games WHERE announced=0 AND {EXACT_SQL} "
+        "AND release_ts<? AND release_ts>=?",
         (now, cutoff)
     ).fetchall()
     con.close()
@@ -360,16 +499,18 @@ def mark_announced(igdb_id: int):
     con.close()
 
 
-def upsert_steam_game(steam_id: str, name: str, release_ts: int | None, image_url: str | None = None):
+def upsert_steam_game(steam_id: str, name: str, release_ts: int | None, image_url: str | None = None,
+                      date_precision: str | None = None):
     con = sqlite3.connect(DB_PATH)
     con.execute("""
-        INSERT INTO steam_games (steam_id, name, release_ts, image_url)
-        VALUES (?,?,?,?)
+        INSERT INTO steam_games (steam_id, name, release_ts, image_url, date_precision)
+        VALUES (?,?,?,?,?)
         ON CONFLICT(steam_id) DO UPDATE SET
             name=excluded.name,
             release_ts=excluded.release_ts,
+            date_precision=excluded.date_precision,
             image_url=COALESCE(excluded.image_url, image_url)
-    """, (steam_id, name, release_ts, image_url))
+    """, (steam_id, name, release_ts, image_url, date_precision))
     con.commit()
     con.close()
 
@@ -378,12 +519,12 @@ def get_steam_watchlist() -> list[dict]:
     now = int(datetime.now(timezone.utc).timestamp())
     con = sqlite3.connect(DB_PATH)
     rows = con.execute(
-        "SELECT steam_id, name, release_ts FROM steam_games "
-        "WHERE announced=0 AND (release_ts IS NULL OR release_ts > ?) ORDER BY release_ts",
+        "SELECT steam_id, name, release_ts, date_precision FROM steam_games "
+        f"WHERE announced=0 AND {UPCOMING_SQL} ORDER BY release_ts",
         (now,)
     ).fetchall()
     con.close()
-    return [{"steam_id": r[0], "name": r[1], "release_ts": r[2]} for r in rows]
+    return [{"steam_id": r[0], "name": r[1], "release_ts": r[2], "date_precision": r[3]} for r in rows]
 
 
 def get_steam_launching_today() -> list[dict]:
@@ -392,7 +533,8 @@ def get_steam_launching_today() -> list[dict]:
     end = start + 86400
     con = sqlite3.connect(DB_PATH)
     rows = con.execute(
-        "SELECT steam_id, name, release_ts, image_url FROM steam_games WHERE announced=0 AND release_ts>=? AND release_ts<? AND release_ts<=?",
+        f"SELECT steam_id, name, release_ts, image_url FROM steam_games WHERE announced=0 AND {EXACT_SQL} "
+        "AND release_ts>=? AND release_ts<? AND release_ts<=?",
         (start, end, int(now.timestamp()))
     ).fetchall()
     con.close()
@@ -848,25 +990,12 @@ async def fetch_steam_coming_soon(session: aiohttp.ClientSession, steam_app_id: 
     return bool(rel["coming_soon"])
 
 
-async def fetch_steam_release_date(session: aiohttp.ClientSession, steam_app_id: str) -> int | None:
-    """Return the release timestamp from Steam's appdetails API, or None if unavailable/vague."""
-    from dateutil import parser as dateparser
+async def fetch_steam_release_date(session: aiohttp.ClientSession, steam_app_id: str) -> tuple[int | None, str | None]:
+    """(release_ts, precision) from Steam's appdetails API; (None, None) if unavailable."""
     rel = await _fetch_steam_appdetails_release(session, steam_app_id)
     if rel is None:
-        return None
-    date_str = rel.get("date", "").strip()
-    if not date_str:
-        return None
-    # Skip vague dates like "2026" or "Q3 2026"
-    if re.fullmatch(r'Q?\d{1,2}\s*\d{4}|\d{4}', date_str):
-        return None
-    try:
-        dt = dateparser.parse(date_str)
-        if dt:
-            return date_only_ts(int(dt.replace(tzinfo=timezone.utc).timestamp()))
-    except Exception:
-        pass
-    return None
+        return None, None
+    return parse_store_date(rel.get("date"))
 
 
 async def fetch_steam_review_score(session: aiohttp.ClientSession, steam_app_id: str) -> dict | None:
@@ -929,8 +1058,49 @@ async def fetch_steam_unlock_time(session: aiohttp.ClientSession, steam_app_id: 
 
 async def search_game(session: aiohttp.ClientSession, name: str) -> list[dict]:
     """Return top matches for a game name."""
-    body = f'search "{name}"; fields id,name,hypes,first_release_date; limit 5;'
-    return await igdb_query(session, "games", body)
+    body = f'search "{name}"; fields id,name,hypes,first_release_date,{IGDB_RELEASE_FIELDS}; limit 5;'
+    res = await igdb_query(session, "games", body)
+    if not _igdb_ok(res):
+        body = f'search "{name}"; fields id,name,hypes,first_release_date,{IGDB_RELEASE_FIELDS_OLD}; limit 5;'
+        res = await igdb_query(session, "games", body)
+    return res if _igdb_ok(res) else []
+
+
+# Release-date precision fields. date_format replaced release_dates.category;
+# fall back to category if IGDB ever rejects the expansion.
+IGDB_RELEASE_FIELDS = "release_dates.date,release_dates.human,release_dates.date_format.format"
+IGDB_RELEASE_FIELDS_OLD = "release_dates.date,release_dates.human,release_dates.category"
+
+
+def _igdb_ok(res) -> bool:
+    """True for a normal IGDB result list (errors come back as [{"status": 400, ...}] or a dict)."""
+    return isinstance(res, list) and not any(isinstance(r, dict) and "status" in r and "id" not in r for r in res)
+
+
+async def fetch_igdb_releases(session: aiohttp.ClientSession, igdb_ids: list[int]) -> dict[int, dict] | None:
+    """Current IGDB release info for these games, keyed by id. None if IGDB failed."""
+    out: dict[int, dict] = {}
+    for i in range(0, len(igdb_ids), 200):
+        chunk = ",".join(str(x) for x in igdb_ids[i:i + 200])
+        res = None
+        for fields in (IGDB_RELEASE_FIELDS, IGDB_RELEASE_FIELDS_OLD):
+            try:
+                res = await igdb_query(session, "games",
+                                       f"fields id,name,first_release_date,{fields}; where id = ({chunk}); limit 500;")
+            except Exception as exc:
+                log.warning("IGDB release refresh failed: %s", exc)
+                res = None
+                continue
+            if _igdb_ok(res):
+                break
+            log.warning("IGDB rejected release refresh query: %s", res)
+            res = None
+        if res is None:
+            return None
+        for g in res:
+            if isinstance(g, dict) and g.get("id"):
+                out[g["id"]] = g
+    return out
 
 
 async def fetch_high_profile_upcoming(session: aiohttp.ClientSession) -> list[dict]:
@@ -938,11 +1108,14 @@ async def fetch_high_profile_upcoming(session: aiohttp.ClientSession) -> list[di
     now = int(datetime.now(timezone.utc).timestamp())
     future = now + 90 * 86400
     body = (
-        f"fields id,name,hypes,first_release_date; "
+        f"fields id,name,hypes,first_release_date,{{fields}}; "
         f"where hypes >= {HYPE_THRESHOLD} & first_release_date >= {now} & first_release_date <= {future}; "
         f"sort hypes desc; limit 50;"
     )
-    return await igdb_query(session, "games", body)
+    res = await igdb_query(session, "games", body.format(fields=IGDB_RELEASE_FIELDS))
+    if not _igdb_ok(res):
+        res = await igdb_query(session, "games", body.format(fields=IGDB_RELEASE_FIELDS_OLD))
+    return res
 
 
 async def fetch_recent_multiplayer(session: aiohttp.ClientSession) -> list[dict] | None:
@@ -1030,7 +1203,6 @@ def get_recent_multiplayer() -> list[dict]:
 async def fetch_steam_wishlist_games(session: aiohttp.ClientSession) -> list[dict]:
     """Fetch Steam's most wishlisted upcoming games via the search API."""
     from bs4 import BeautifulSoup
-    from dateutil import parser as dateparser
 
     url = (
         "https://store.steampowered.com/search/results/"
@@ -1065,22 +1237,13 @@ async def fetch_steam_wishlist_games(session: aiohttp.ClientSession) -> list[dic
         # can't be derived here, so this gets replaced via appdetails below.
         image_url = f"https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/header.jpg"
 
-        # Release date — skip vague dates like "2026" or "Q1 2026" (no specific day)
-        release_ts = None
+        # Release date: "2026" or "Q1 2026" is kept as a year/quarter
+        # placeholder (shown as the year, never announced)
         date_tag = item.select_one(".search_released")
-        if date_tag:
-            date_text = date_tag.get_text(strip=True)
-            import re as _re
-            is_vague = bool(_re.fullmatch(r'Q?\d{1,2}\s*\d{4}|\d{4}', date_text.strip()))
-            if not is_vague:
-                try:
-                    dt = dateparser.parse(date_text)
-                    if dt:
-                        release_ts = date_only_ts(int(dt.replace(tzinfo=timezone.utc).timestamp()))
-                except Exception:
-                    pass
+        release_ts, precision = parse_store_date(date_tag.get_text(strip=True) if date_tag else "")
 
-        games.append({"steam_id": app_id, "name": name, "release_ts": release_ts, "image_url": image_url})
+        games.append({"steam_id": app_id, "name": name, "release_ts": release_ts,
+                      "date_precision": precision, "image_url": image_url})
 
     # Steam's appdetails carries the canonical header URL (hashed path for
     # newer apps). Fall back to the legacy guess when it isn't available.
@@ -1237,9 +1400,9 @@ async def _add_watch(game: str) -> tuple[dict | None, str]:
             return None, f"No games found matching **{game}**."
         result = results[0]
 
-        release_ts = date_only_ts(result.get("first_release_date"))
+        release_ts, precision = igdb_release(result)
         now_ts = datetime.now(timezone.utc).timestamp()
-        if release_ts and release_ts <= now_ts:
+        if release_ts and release_ts <= now_ts and is_exact(precision):
             release_dt = datetime.fromtimestamp(release_ts, tz=timezone.utc)
             return None, (f"**{result['name']}** already launched ({release_dt.strftime('%b %d, %Y')}) — "
                           "only upcoming games can be added to the watch list.")
@@ -1251,12 +1414,15 @@ async def _add_watch(game: str) -> tuple[dict | None, str]:
     # can tell the user after the merge.
     twins = _twin_rows({"igdb_id": result["id"], "name": result["name"], "steam_app_id": steam_app_id})
 
-    upsert_game(result["id"], result["name"], release_ts, manual=True, image_url=image_url, steam_app_id=steam_app_id, platforms=platforms, ps_url=ps_url, xbox_url=xbox_url, nsw_url=nsw_url, web_url=web_url)
+    upsert_game(result["id"], result["name"], release_ts, manual=True, image_url=image_url, steam_app_id=steam_app_id, platforms=platforms, ps_url=ps_url, xbox_url=xbox_url, nsw_url=nsw_url, web_url=web_url, date_precision=precision)
     for note in reconcile_duplicates():
         log.info(note)
     await push_watchlist_to_website()
 
-    if release_ts:
+    if release_ts and not is_exact(precision):
+        msg = (f"Now watching **{result['name']}** — releases {release_label(release_ts, precision)} "
+               "(no exact date yet; it updates automatically once one is announced).")
+    elif release_ts:
         release_dt = datetime.fromtimestamp(release_ts, tz=timezone.utc)
         msg = f"Now watching **{result['name']}** — releases {discord.utils.format_dt(release_dt, 'D')}."
     else:
@@ -1510,7 +1676,7 @@ async def refresh_unlock_times():
             unlock_ts = await fetch_steam_unlock_time(session, steam_app_id)
             if unlock_ts and unlock_ts != current_ts:
                 con = sqlite3.connect(DB_PATH)
-                con.execute("UPDATE watched_games SET release_ts=? WHERE igdb_id=?", (unlock_ts, igdb_id))
+                con.execute("UPDATE watched_games SET release_ts=?, date_precision='day' WHERE igdb_id=?", (unlock_ts, igdb_id))
                 con.commit()
                 con.close()
                 log.info("Refined unlock time for %s → %s UTC", name,
@@ -1520,7 +1686,7 @@ async def refresh_unlock_times():
             unlock_ts = await fetch_steam_unlock_time(session, steam_id)
             if unlock_ts and unlock_ts != current_ts:
                 con = sqlite3.connect(DB_PATH)
-                con.execute("UPDATE steam_games SET release_ts=? WHERE steam_id=?", (unlock_ts, steam_id))
+                con.execute("UPDATE steam_games SET release_ts=?, date_precision='day' WHERE steam_id=?", (unlock_ts, steam_id))
                 con.commit()
                 con.close()
                 log.info("Refined unlock time for %s → %s UTC", name,
@@ -1734,17 +1900,17 @@ def _build_watchlist_embeds() -> list[discord.Embed]:
 
     now_ts = datetime.now(timezone.utc).timestamp()
 
-    def date_str(release_ts):
+    def date_str(release_ts, precision=None):
         if not release_ts:
             return "TBA"
-        dt = datetime.fromtimestamp(release_ts, tz=timezone.utc)
+        if not is_exact(precision):
+            # only the year is known for sure
+            return f"releases {release_label(release_ts, precision)}"
         if 0 < release_ts - now_ts < 86400:
             # exact unlock hour isn't in the databases, so don't pretend
             return "**Less than 24hrs!**"
         prefix = "released" if release_ts < now_ts else "releases"
-        # plain UTC calendar date — matches the store listing instead of
-        # shifting a day for viewers behind UTC
-        return f"{prefix} {dt.strftime('%b %d, %Y')}"
+        return f"{prefix} {release_label(release_ts, precision)}"
 
     def store_url(g: dict) -> str | None:
         """Best link for the game name: Steam, else PS, Xbox, Nintendo, official site."""
@@ -1773,7 +1939,7 @@ def _build_watchlist_embeds() -> list[discord.Embed]:
     def format_entry(g: dict, tag: str) -> str:
         url = store_url(g)
         name = f"[{g['name']}]({url})" if url else f"**{g['name']}**"
-        return f"{tag} {name}{platform_badges(g)} — {date_str(g['release_ts'])}"
+        return f"{tag} {name}{platform_badges(g)} — {date_str(g['release_ts'], g.get('date_precision'))}"
 
     # IGDB rows first so their richer entry wins; then drop anything that is
     # the same game by Steam app id or name (IGDB vs Steam copies, or two
@@ -1782,7 +1948,7 @@ def _build_watchlist_embeds() -> list[discord.Embed]:
     all_games += [{**g, "tag": "🎮"} for g in steam_games]
     all_games = _dedup_same_game(all_games)
 
-    all_games.sort(key=lambda g: g["release_ts"] if g["release_ts"] else float("inf"))
+    all_games.sort(key=watch_sort_key)
 
     if not all_games:
         return []
@@ -1820,30 +1986,35 @@ def _build_site_payload() -> dict:
     con = sqlite3.connect(DB_PATH)
 
     igdb_rows = con.execute(
-        "SELECT name, release_ts, manual, image_url, steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url FROM watched_games "
-        "WHERE announced=0 AND (release_ts IS NULL OR release_ts > ?) ORDER BY release_ts",
+        "SELECT name, release_ts, manual, image_url, steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url, "
+        f"date_precision FROM watched_games WHERE announced=0 AND {UPCOMING_SQL} ORDER BY release_ts",
         (now_ts,),
     ).fetchall()
     steam_rows = con.execute(
-        "SELECT name, release_ts, image_url, steam_id FROM steam_games "
-        "WHERE announced=0 AND (release_ts IS NULL OR release_ts > ?) ORDER BY release_ts",
+        "SELECT name, release_ts, image_url, steam_id, date_precision FROM steam_games "
+        f"WHERE announced=0 AND {UPCOMING_SQL} ORDER BY release_ts",
         (now_ts,),
     ).fetchall()
 
+    # date_precision: "day" for a real launch date, else "month"/"quarter"/
+    # "year" (a placeholder at the end of that period; the site shows only
+    # the year)
     upcoming = [
         {"name": r[0], "release_ts": r[1], "tag": "manual" if r[2] else "igdb",
          "image_url": r[3], "steam_app_id": r[4], "platforms": r[5],
-         "ps_url": r[6], "xbox_url": r[7], "nsw_url": r[8], "web_url": r[9]}
+         "ps_url": r[6], "xbox_url": r[7], "nsw_url": r[8], "web_url": r[9],
+         "date_precision": r[10] or "day"}
         for r in igdb_rows
     ]
     upcoming += [
         {"name": r[0], "release_ts": r[1], "tag": "steam",
          "image_url": r[2], "steam_app_id": r[3], "platforms": None,
-         "ps_url": None, "xbox_url": None, "nsw_url": None, "web_url": None}
+         "ps_url": None, "xbox_url": None, "nsw_url": None, "web_url": None,
+         "date_precision": r[4] or "day"}
         for r in steam_rows
     ]
     upcoming = _dedup_same_game(upcoming)
-    upcoming.sort(key=lambda g: g["release_ts"] if g["release_ts"] else float("inf"))
+    upcoming.sort(key=watch_sort_key)
 
     featured = None
     # only feature genuinely recent launches (not back-catalog games that
@@ -2065,6 +2236,48 @@ async def before_lan_tracker():
     await bot.wait_until_ready()
 
 
+async def refresh_tracked_release_dates(session: aiohttp.ClientSession) -> int:
+    """Update every unannounced watched game's date from IGDB. Returns rows changed.
+
+    A change within a day at the same precision is ignored, so a precise
+    Steam unlock time already stored for launch day isn't reset to 8am.
+    """
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute("SELECT igdb_id, name, release_ts, date_precision FROM watched_games "
+                       "WHERE announced=0").fetchall()
+    con.close()
+    if not rows:
+        return 0
+    info = await fetch_igdb_releases(session, [r[0] for r in rows])
+    if info is None:
+        return 0
+    changed = 0
+    for igdb_id, name, old_ts, old_prec in rows:
+        g = info.get(igdb_id)
+        if g is None:
+            continue  # not returned (merged or removed on IGDB): leave it alone
+        new_ts, new_prec = igdb_release(g)
+        if new_ts is None and old_ts is not None and is_exact(old_prec):
+            continue  # IGDB lost the date; keep the exact one we have
+        same_prec = (old_prec or "day") == (new_prec or "day")
+        if same_prec and (new_ts == old_ts or (new_ts and old_ts and abs(new_ts - old_ts) <= 86400)):
+            if old_prec is None and new_prec is not None:
+                con = sqlite3.connect(DB_PATH)
+                con.execute("UPDATE watched_games SET date_precision=? WHERE igdb_id=?", (new_prec, igdb_id))
+                con.commit()
+                con.close()
+            continue
+        con = sqlite3.connect(DB_PATH)
+        con.execute("UPDATE watched_games SET release_ts=?, date_precision=? WHERE igdb_id=?",
+                    (new_ts, new_prec, igdb_id))
+        con.commit()
+        con.close()
+        changed += 1
+        log.info("Release date for %s changed on IGDB: %s → %s", name,
+                 release_label(old_ts, old_prec), release_label(new_ts, new_prec))
+    return changed
+
+
 async def _sync_high_profile() -> int:
     total = 0
     async with aiohttp.ClientSession() as session:
@@ -2076,7 +2289,8 @@ async def _sync_high_profile() -> int:
             for g in valid:
                 image_url = await fetch_cover_url(session, g["id"])
                 steam_app_id, platforms, ps_url, xbox_url, nsw_url, web_url = store_info.get(g["id"], (None,) * 6)
-                upsert_game(g["id"], g["name"], date_only_ts(g.get("first_release_date")), manual=False, image_url=image_url, source="igdb", steam_app_id=steam_app_id, platforms=platforms, ps_url=ps_url, xbox_url=xbox_url, nsw_url=nsw_url, web_url=web_url)
+                release_ts, precision = igdb_release(g)
+                upsert_game(g["id"], g["name"], release_ts, manual=False, image_url=image_url, source="igdb", steam_app_id=steam_app_id, platforms=platforms, ps_url=ps_url, xbox_url=xbox_url, nsw_url=nsw_url, web_url=web_url, date_precision=precision)
             log.info("Synced %d IGDB games", len(valid))
             total += len(valid)
         else:
@@ -2085,7 +2299,7 @@ async def _sync_high_profile() -> int:
         # Steam
         steam_games = await fetch_steam_wishlist_games(session)
         for g in steam_games:
-            upsert_steam_game(g["steam_id"], g["name"], g.get("release_ts"), g.get("image_url"))
+            upsert_steam_game(g["steam_id"], g["name"], g.get("release_ts"), g.get("image_url"), g.get("date_precision"))
         total += len(steam_games)
 
         # Backfill store info for tracked games that are missing it (e.g. manual adds,
@@ -2114,27 +2328,36 @@ async def _sync_high_profile() -> int:
             con.close()
             log.info("Backfilled store info for %d games", len(missing))
 
+        # Re-read every tracked game's date from IGDB. The high-profile query
+        # above only covers the next 90 days, so without this a manually
+        # added game kept whatever date it had when it was added.
+        await refresh_tracked_release_dates(session)
+
         # Correct release dates using Steam's appdetails for any game where
         # IGDB and Steam disagree (Steam dates are more reliable post-announcement)
         con = sqlite3.connect(DB_PATH)
         date_candidates = con.execute(
-            "SELECT igdb_id, name, steam_app_id, release_ts FROM watched_games "
+            "SELECT igdb_id, name, steam_app_id, release_ts, date_precision FROM watched_games "
             "WHERE announced=0 AND steam_app_id IS NOT NULL"
         ).fetchall()
         con.close()
-        for igdb_id, name, steam_app_id, igdb_ts in date_candidates:
-            steam_ts = await fetch_steam_release_date(session, steam_app_id)
+        for igdb_id, name, steam_app_id, igdb_ts, igdb_prec in date_candidates:
+            steam_ts, steam_prec = await fetch_steam_release_date(session, steam_app_id)
             if steam_ts is None:
                 continue
-            # Only update if Steam's date differs by more than a day (ignore minor timezone rounding)
-            if igdb_ts is None or abs(steam_ts - igdb_ts) > 86400:
+            steam_rank = PRECISION_RANK[steam_prec]
+            igdb_rank = PRECISION_RANK.get(igdb_prec or "day")
+            # Take Steam's date when it is more exact than IGDB's, or equally
+            # exact but more than a day apart (ignore minor timezone rounding)
+            if (igdb_ts is None or steam_rank > igdb_rank
+                    or (steam_rank == igdb_rank and abs(steam_ts - igdb_ts) > 86400)):
                 con = sqlite3.connect(DB_PATH)
-                con.execute("UPDATE watched_games SET release_ts=? WHERE igdb_id=?", (steam_ts, igdb_id))
+                con.execute("UPDATE watched_games SET release_ts=?, date_precision=? WHERE igdb_id=?",
+                            (steam_ts, steam_prec, igdb_id))
                 con.commit()
                 con.close()
-                old = datetime.fromtimestamp(igdb_ts, tz=timezone.utc).strftime('%b %d') if igdb_ts else "TBA"
-                new = datetime.fromtimestamp(steam_ts, tz=timezone.utc).strftime('%b %d, %Y')
-                log.info("Corrected release date for %s: %s → %s (Steam)", name, old, new)
+                log.info("Corrected release date for %s: %s → %s (Steam)", name,
+                         release_label(igdb_ts, igdb_prec), release_label(steam_ts, steam_prec))
 
         # Recent multiplayer/co-op releases for the club site's "New to try"
         if WEBSITE_PUSH_URL:
@@ -2282,10 +2505,10 @@ async def _filter_unreleased_on_steam(games: list[dict]) -> list[dict]:
             if unlock_ts and unlock_ts != game.get("release_ts"):
                 con = sqlite3.connect(DB_PATH)
                 if "igdb_id" in game:
-                    con.execute("UPDATE watched_games SET release_ts=? WHERE igdb_id=?",
+                    con.execute("UPDATE watched_games SET release_ts=?, date_precision='day' WHERE igdb_id=?",
                                 (unlock_ts, game["igdb_id"]))
                 else:
-                    con.execute("UPDATE steam_games SET release_ts=? WHERE steam_id=?",
+                    con.execute("UPDATE steam_games SET release_ts=?, date_precision='day' WHERE steam_id=?",
                                 (unlock_ts, game["steam_id"]))
                 con.commit()
                 con.close()

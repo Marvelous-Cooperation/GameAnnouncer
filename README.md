@@ -33,6 +33,11 @@ A Discord bot that tracks upcoming game releases and announces them on launch da
 - 🎮 — Auto-tracked from Steam (most wishlisted)
 - 📌 — Manually added via `/watch`
 
+## Release Dates
+
+- Every tracked game's date is re-read from IGDB on each sync (manual `/watch` adds included), and Steam's date wins when it is more exact
+- When only the year, quarter or month is known (IGDB files a "2026" release as Dec 31), the watch list and the club site show just the year. These games sort after every dated game that year and are never announced as launched until a real date appears
+
 ## Setup
 
 ### 1. Create a Discord Application
@@ -100,7 +105,7 @@ The bot is designed to run continuously. [Railway](https://railway.com) is recom
 
 ## How It Works
 
-- **Daily at midnight UTC** — syncs IGDB and Steam for new/updated games, announces any games launching that day
+- **Daily at 12:00 UTC (8am Eastern) and on startup** — syncs IGDB and Steam for new/updated games, refreshes the release date of every tracked game, announces any games launching that day
 - **Every Friday at 6pm EST** — syncs and posts the full watch list to the announcement channel
 - **Every 6 hours** — checks Steam reviews for tracked games that just launched, and scans Steam's Popular New Releases for untracked games that hit Overwhelmingly Positive within `SLEEPER_HIT_WINDOW_DAYS` (default 30) of release. Both require at least `REVIEW_MILESTONE_MIN_REVIEWS` reviews (default 900; Steam itself grants the label at 500). Each game is announced once
 - **Club website** — after each sync the bot pushes the watch list plus popular PC multiplayer, co-op and MMO releases from the last `RECENT_MP_DAYS` days. The site shows the ones released since the previous LAN as "New to try"
