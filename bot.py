@@ -1,5 +1,6 @@
 import os
 import asyncio
+import functools
 import aiohttp
 import re
 import sqlite3
@@ -197,6 +198,9 @@ GAME_MODE_LABELS = {3: "Co-op", 2: "Multiplayer", 5: "MMO", 6: "Battle royale", 
 LAN_TRACKING = os.getenv("LAN_TRACKING", "1") not in ("0", "false", "False", "")
 LAN_SAMPLE_MINUTES = 5
 LAN_PUSH_EVERY_SAMPLES = 3       # push running totals every 15 minutes
+# Raw samples (who played what, when) are deleted once final totals reach the
+# site, and in any case this many days after the event ends.
+LAN_RAW_KEEP_DAYS = int(os.getenv("LAN_RAW_KEEP_DAYS", "3"))
 
 
 # ---------------------------------------------------------------------------
@@ -710,33 +714,82 @@ def reconcile_duplicates() -> list[str]:
 _igdb_token: str | None = None
 _igdb_token_expiry: float = 0.0
 
+IGDB_TIMEOUT = aiohttp.ClientTimeout(total=30)
+IGDB_MIN_INTERVAL = 0.3          # seconds between requests; IGDB allows 4 per second
+IGDB_RETRY_BASE_SECONDS = 1.0    # 429/5xx retries wait 1s, 2s, 4s
+IGDB_RETRIES = 3
+_igdb_lock = asyncio.Lock()
+_igdb_last_request = 0.0
+
 
 async def igdb_token(session: aiohttp.ClientSession) -> str:
     global _igdb_token, _igdb_token_expiry
     if _igdb_token and datetime.now().timestamp() < _igdb_token_expiry - 60:
         return _igdb_token
+    # Credentials go in the form body: a URL (with its query string) can end
+    # up in error messages and logs.
     async with session.post(
         "https://id.twitch.tv/oauth2/token",
-        params={
+        data={
             "client_id": IGDB_CLIENT_ID,
             "client_secret": IGDB_CLIENT_SECRET,
             "grant_type": "client_credentials",
-        }
+        },
+        timeout=IGDB_TIMEOUT,
     ) as resp:
-        data = await resp.json()
+        try:
+            data = await resp.json(content_type=None)
+        except ValueError:
+            data = None
+        status = resp.status
+    if status != 200 or not isinstance(data, dict) or "access_token" not in data:
+        raise RuntimeError(f"Twitch token request failed: HTTP {status}")
     _igdb_token = data["access_token"]
-    _igdb_token_expiry = datetime.now().timestamp() + data["expires_in"]
+    _igdb_token_expiry = datetime.now().timestamp() + int(data.get("expires_in") or 3600)
     return _igdb_token
 
 
+async def _igdb_wait_turn():
+    """Space requests IGDB_MIN_INTERVAL apart across the whole bot."""
+    global _igdb_last_request
+    async with _igdb_lock:
+        wait = _igdb_last_request + IGDB_MIN_INTERVAL - asyncio.get_running_loop().time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _igdb_last_request = asyncio.get_running_loop().time()
+
+
 async def igdb_query(session: aiohttp.ClientSession, endpoint: str, body: str) -> list[dict]:
+    """Run one IGDB query. Always returns a list.
+
+    A failed request comes back as a list of error objects
+    ([{"status": 400, "title": ...}]), which _igdb_ok() reports as not OK and
+    which code reading rows simply skips. 429 and 5xx replies are retried.
+    """
     token = await igdb_token(session)
     headers = {
         "Client-ID": IGDB_CLIENT_ID,
         "Authorization": f"Bearer {token}",
     }
-    async with session.post(f"https://api.igdb.com/v4/{endpoint}", headers=headers, data=body) as resp:
-        return await resp.json()
+    for attempt in range(IGDB_RETRIES + 1):
+        await _igdb_wait_turn()
+        async with session.post(f"https://api.igdb.com/v4/{endpoint}", headers=headers, data=body,
+                                timeout=IGDB_TIMEOUT) as resp:
+            status = resp.status
+            try:
+                data = await resp.json(content_type=None)
+            except ValueError:
+                data = None
+        if (status == 429 or status >= 500) and attempt < IGDB_RETRIES:
+            await asyncio.sleep(IGDB_RETRY_BASE_SECONDS * 2 ** attempt)
+            continue
+        break
+    if status == 200 and isinstance(data, list):
+        return data
+    if isinstance(data, list) and all(isinstance(r, dict) and "status" in r for r in data) and data:
+        return data
+    log.warning("IGDB %s query failed: HTTP %s", endpoint, status)
+    return [{"status": status, "title": f"IGDB {endpoint} request failed"}]
 
 
 async def fetch_cover_url(session: aiohttp.ClientSession, game_id: int) -> str | None:
@@ -1115,7 +1168,7 @@ async def fetch_high_profile_upcoming(session: aiohttp.ClientSession) -> list[di
     res = await igdb_query(session, "games", body.format(fields=IGDB_RELEASE_FIELDS))
     if not _igdb_ok(res):
         res = await igdb_query(session, "games", body.format(fields=IGDB_RELEASE_FIELDS_OLD))
-    return res
+    return res if _igdb_ok(res) else []
 
 
 async def fetch_recent_multiplayer(session: aiohttp.ClientSession) -> list[dict] | None:
@@ -1138,7 +1191,7 @@ async def fetch_recent_multiplayer(session: aiohttp.ClientSession) -> list[dict]
         except Exception as exc:
             log.warning("IGDB recent multiplayer query failed: %s", exc)
             continue
-        if isinstance(res, list):
+        if _igdb_ok(res):
             rows = res
             break
         log.warning("IGDB rejected recent multiplayer query: %s", res)
@@ -1348,14 +1401,10 @@ async def on_ready():
     log.info("Logged in as %s", bot.user)
     await tree.sync()
     log.info("Slash commands synced")
-    daily_check.start()
-    weekly_watchlist.start()
-    refresh_unlock_times.start()
-    launch_monitor.start()
-    review_monitor.start()
-    if not lan_tracker.is_running():
-        lan_tracker.start()
-    asyncio.create_task(_startup_check())
+    start_background_loops()
+    task = asyncio.create_task(logs_errors(_startup_check)())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 # ---------------------------------------------------------------------------
@@ -1507,23 +1556,38 @@ async def slash_subscriptions(interaction: discord.Interaction):
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
-@tree.command(name="unwatch", description="Remove a game from the watch list")
-@app_commands.describe(game="Name of the game to remove")
-async def slash_unwatch(interaction: discord.Interaction, game: str):
-    watchlist = get_watchlist()
-    name_lower = game.lower()
-    matches = [g for g in watchlist if name_lower in g["name"].lower()]
+def match_watched_game(watchlist: list[dict], query: str) -> tuple[dict | None, list[dict]]:
+    """(the game whose name equals query ignoring case, or None; up to 10 partial matches)."""
+    q = query.strip().casefold()
+    exact = next((g for g in watchlist if g["name"].strip().casefold() == q), None)
+    partial = [g for g in watchlist if q and q in g["name"].casefold()][:10]
+    return exact, partial
 
-    if not matches:
-        await interaction.response.send_message(f"No watched game matches **{game}**.", ephemeral=True)
+
+@tree.command(name="unwatch", description="Remove a game from the watch list")
+@app_commands.describe(game="The game to remove (pick it from the list)")
+async def slash_unwatch(interaction: discord.Interaction, game: str):
+    exact, partial = match_watched_game(get_watchlist(), game)
+    if exact is None:
+        if partial:
+            names = ", ".join(f"**{g['name']}**" for g in partial)
+            msg = f"Nothing removed. Pick one exact name from the list, for example: {names}"
+        else:
+            msg = f"No watched game matches **{game}**."
+        await interaction.response.send_message(msg, ephemeral=True)
         return
 
-    for g in matches:
-        remove_game(g["igdb_id"])
-
-    names = ", ".join(f"**{g['name']}**" for g in matches)
-    await interaction.response.send_message(f"Removed {names} from the watch list.", ephemeral=True)
+    remove_game(exact["igdb_id"])
+    log.info("%s (%s) removed %s from the watch list", interaction.user, interaction.user.id, exact["name"])
+    await interaction.response.send_message(f"Removed **{exact['name']}** from the watch list.", ephemeral=True)
     await push_watchlist_to_website()
+
+
+@slash_unwatch.autocomplete("game")
+async def unwatch_autocomplete(interaction: discord.Interaction, current: str):
+    watchlist = get_watchlist()
+    games = match_watched_game(watchlist, current)[1] if current.strip() else watchlist[:10]
+    return [app_commands.Choice(name=g["name"][:100], value=g["name"][:100]) for g in games[:25]]
 
 
 @tree.command(name="watchlist", description="Show all currently watched games (private — only you can see it)")
@@ -1618,8 +1682,27 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 # ---------------------------------------------------------------------------
 # Scheduled tasks
 # ---------------------------------------------------------------------------
+# discord.py only retries a loop after network errors; any other exception
+# would end the loop for good. logs_errors keeps each loop alive: a failed
+# round is logged with its traceback and the next round runs on schedule.
+
+_background_tasks: set = set()
+
+
+def logs_errors(func):
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("%s round failed", func.__name__)
+    return wrapper
+
 
 @tasks.loop(hours=24)
+@logs_errors
 async def daily_check():
     log.info("Running daily game check")
     await _sync_high_profile()
@@ -1650,6 +1733,7 @@ async def _startup_check():
 
 
 @tasks.loop(hours=1)
+@logs_errors
 async def refresh_unlock_times():
     """Scrape Steam for precise unlock timestamps for games launching within 48 hours."""
     now_ts = int(datetime.now(timezone.utc).timestamp())
@@ -1699,6 +1783,7 @@ async def before_refresh_unlock_times():
 
 
 @tasks.loop(minutes=30)
+@logs_errors
 async def launch_monitor():
     """Announce any game whose precise unlock time just passed."""
     await _announce_launches(include_overdue=True)
@@ -1711,6 +1796,7 @@ async def before_launch_monitor():
 
 
 @tasks.loop(hours=6)
+@logs_errors
 async def review_monitor():
     """Post a shout-out when a recently released game hits Overwhelmingly Positive on Steam."""
     await _announce_review_milestones()
@@ -1858,6 +1944,7 @@ async def _announce_sleeper_hits():
 
 
 @tasks.loop(hours=168)  # weekly
+@logs_errors
 async def weekly_watchlist():
     log.info("Syncing games before weekly watchlist post")
     await _sync_high_profile()
@@ -2199,12 +2286,46 @@ async def finalize_ended_lan_events(session: aiohttp.ClientSession, now_ts: int)
         log.info("Finalized LAN activity for event %s (%d games)", event_id, len(games))
 
 
+def finalized_lan_event_ids() -> set[int]:
+    con = sqlite3.connect(DB_PATH)
+    ids = {r[0] for r in con.execute("SELECT event_id FROM lan_events WHERE finalized_at IS NOT NULL")}
+    con.close()
+    return ids
+
+
+def purge_old_lan_samples(now_ts: int) -> int:
+    """Delete raw samples that should no longer exist; returns how many.
+
+    Covers samples of finalized events, and of events that ended more than
+    LAN_RAW_KEEP_DAYS ago even if their final push never succeeded. Samples
+    with no known event end are dropped a week after that.
+    """
+    cutoff = now_ts - LAN_RAW_KEEP_DAYS * 86400
+    con = sqlite3.connect(DB_PATH)
+    cur = con.execute(
+        "DELETE FROM lan_samples WHERE event_id IN ("
+        "  SELECT event_id FROM lan_events WHERE finalized_at IS NOT NULL"
+        "  OR (end_ts IS NOT NULL AND end_ts <= ?)"
+        ") OR sample_ts <= ?",
+        (cutoff, cutoff - 7 * 86400),
+    )
+    con.commit()
+    con.close()
+    if cur.rowcount:
+        log.info("Deleted %d old LAN activity samples", cur.rowcount)
+    return cur.rowcount
+
+
 @tasks.loop(minutes=LAN_SAMPLE_MINUTES)
 async def lan_tracker():
     global _lan_events_cache, _lan_events_fetched
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    try:
+        purge_old_lan_samples(now_ts)   # runs even with tracking turned off
+    except Exception:
+        log.exception("LAN sample cleanup failed")
     if not (LAN_TRACKING and _site_base_url() and WEBSITE_PUSH_KEY):
         return
-    now_ts = int(datetime.now(timezone.utc).timestamp())
     try:
         async with aiohttp.ClientSession() as session:
             running = any(e["start"] <= now_ts < e["end"] for e in _lan_events_cache)
@@ -2214,8 +2335,10 @@ async def lan_tracker():
                 if events is not None:
                     _lan_events_cache, _lan_events_fetched = events, now_ts
                     remember_lan_events(events)
+            finalized = finalized_lan_event_ids()
             for e in _lan_events_cache:
-                if not (e["start"] <= now_ts < e["end"]):
+                # a finalized event stays closed, even if the site later extends it
+                if e["id"] in finalized or not (e["start"] <= now_ts < e["end"]):
                     continue
                 visible, plays = current_attendee_games(e["attendee_ids"])
                 rounds = record_lan_sample(e["id"], now_ts, plays)
@@ -2234,6 +2357,18 @@ async def lan_tracker():
 @lan_tracker.before_loop
 async def before_lan_tracker():
     await bot.wait_until_ready()
+
+
+BACKGROUND_LOOPS = (daily_check, weekly_watchlist, refresh_unlock_times, launch_monitor,
+                    review_monitor, lan_tracker)
+
+
+def start_background_loops():
+    """Start any loop that isn't running. on_ready fires again after a reconnect,
+    and start() on a running loop raises, so each one is checked."""
+    for loop in BACKGROUND_LOOPS:
+        if not loop.is_running():
+            loop.start()
 
 
 async def refresh_tracked_release_dates(session: aiohttp.ClientSession) -> int:

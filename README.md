@@ -19,7 +19,7 @@ A Discord bot that tracks upcoming game releases and announces them on launch da
 | Command | Description | Permission |
 |---|---|---|
 | `/watch <game>` | Add an upcoming game to the watch list by name (already-released games are rejected) | Everyone |
-| `/unwatch <game>` | Remove a game from the watch list | Everyone |
+| `/unwatch <game>` | Remove one game from the watch list (pick its exact name from the suggestions) | Everyone |
 | `/watchlist` | Show all watched games sorted by release date | Everyone |
 | `/setchannel [#channel]` | Set the channel for announcements | Manage Channels |
 | `/syncgames` | Manually sync latest games from IGDB + Steam | Manage Server |
@@ -74,6 +74,7 @@ RECENT_MP_DAYS=180          # how far back "new to try" releases go
 RECENT_MP_MIN_HYPES=10      # a game qualifies with this many IGDB hypes...
 RECENT_MP_MIN_RATINGS=5     # ...or this many IGDB ratings
 LAN_TRACKING=1              # set to 0 to turn off LAN game tracking
+LAN_RAW_KEEP_DAYS=3         # raw LAN samples are deleted this many days after the event at the latest
 ```
 
 ### 4. Install Dependencies
@@ -109,6 +110,16 @@ The bot is designed to run continuously. [Railway](https://railway.com) is recom
 - **Every Friday at 6pm EST** — syncs and posts the full watch list to the announcement channel
 - **Every 6 hours** — checks Steam reviews for tracked games that just launched, and scans Steam's Popular New Releases for untracked games that hit Overwhelmingly Positive within `SLEEPER_HIT_WINDOW_DAYS` (default 30) of release. Both require at least `REVIEW_MILESTONE_MIN_REVIEWS` reviews (default 900; Steam itself grants the label at 500). Each game is announced once
 - **Club website** — after each sync the bot pushes the watch list plus popular PC multiplayer, co-op and MMO releases from the last `RECENT_MP_DAYS` days. The site shows the ones released since the previous LAN as "New to try"
-- **During a club LAN** — the bot reads the event window and confirmed (non-waitlist) attendees from the site, then every 5 minutes notes which games those attendees are "Playing" in Discord. Only game names are recorded, and only per-game totals (players, minutes) go to the site. Waitlisted members, non-attendees and non-game statuses are ignored, and the raw samples are deleted once the event's final totals are sent
-- Game data is stored in a local SQLite database (`games.db`)
+- **During a club LAN** — the bot reads the event window and confirmed (non-waitlist) attendees from the site, then every 5 minutes notes which games those attendees are "Playing" in Discord. Only game names are recorded, and only per-game totals (players, minutes) go to the site. Waitlisted members, non-attendees and non-game statuses are ignored, and the raw samples are deleted once the event's final totals are sent, or `LAN_RAW_KEEP_DAYS` (default 3) after the event ends if the site can't be reached. An event's tracking stops for good once its totals are final
+- Game data is stored in a local SQLite database (`games.db`, or the path in `DB_PATH`). On Railway, put `DB_PATH` on a mounted volume, or the database is reset on every deploy
+- A scheduled job that hits an error logs it and runs again at its next time, instead of stopping
 - IGDB images (artwork/cover) and Steam header images are embedded in announcements
+
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest tests
+```
+
+The tests use a throwaway database and never contact Discord, IGDB, Steam or the club site.
