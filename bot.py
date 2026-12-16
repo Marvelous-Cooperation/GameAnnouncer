@@ -760,7 +760,8 @@ async def _igdb_wait_turn():
 
 
 async def igdb_query(session: aiohttp.ClientSession, endpoint: str, body: str) -> list[dict]:
-    """Run one IGDB query. Always returns a list.
+    """Run one IGDB query. Returns a list for any HTTP reply; timeouts and
+    connection errors still raise.
 
     A failed request comes back as a list of error objects
     ([{"status": 400, "title": ...}]), which _igdb_ok() reports as not OK and
@@ -1393,18 +1394,22 @@ intents.presences = True
 intents.members = True
 bot = commands.Bot(command_prefix="/", intents=intents)
 _announce_lock = asyncio.Lock()
+_startup_check_started = False
 tree = bot.tree
 
 
 @bot.event
 async def on_ready():
+    global _startup_check_started
     log.info("Logged in as %s", bot.user)
+    start_background_loops()   # first, so a failed command sync can't stop them
+    if not _startup_check_started:   # on_ready fires again after each reconnect
+        _startup_check_started = True
+        task = asyncio.create_task(logs_errors(_startup_check)())
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
     await tree.sync()
     log.info("Slash commands synced")
-    start_background_loops()
-    task = asyncio.create_task(logs_errors(_startup_check)())
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
 
 
 # ---------------------------------------------------------------------------
@@ -1557,9 +1562,12 @@ async def slash_subscriptions(interaction: discord.Interaction):
 
 
 def match_watched_game(watchlist: list[dict], query: str) -> tuple[dict | None, list[dict]]:
-    """(the game whose name equals query ignoring case, or None; up to 10 partial matches)."""
+    """(the game whose name equals query ignoring case, or whose IGDB id it is, else None;
+    up to 10 partial name matches). Autocomplete sends the id."""
     q = query.strip().casefold()
     exact = next((g for g in watchlist if g["name"].strip().casefold() == q), None)
+    if exact is None and q.isdigit():
+        exact = next((g for g in watchlist if str(g["igdb_id"]) == q), None)
     partial = [g for g in watchlist if q and q in g["name"].casefold()][:10]
     return exact, partial
 
@@ -1587,7 +1595,7 @@ async def slash_unwatch(interaction: discord.Interaction, game: str):
 async def unwatch_autocomplete(interaction: discord.Interaction, current: str):
     watchlist = get_watchlist()
     games = match_watched_game(watchlist, current)[1] if current.strip() else watchlist[:10]
-    return [app_commands.Choice(name=g["name"][:100], value=g["name"][:100]) for g in games[:25]]
+    return [app_commands.Choice(name=g["name"][:100], value=str(g["igdb_id"])) for g in games[:25]]
 
 
 @tree.command(name="watchlist", description="Show all currently watched games (private — only you can see it)")
@@ -1701,11 +1709,21 @@ def logs_errors(func):
     return wrapper
 
 
+async def _sync_safely():
+    """Sync from IGDB and Steam. A failure (IGDB down, a timeout) is logged and
+    the caller carries on with the games already stored, so one bad sync
+    doesn't also cancel that round's announcements or watch list post."""
+    try:
+        await _sync_high_profile()
+    except Exception:
+        log.exception("Game sync failed; using the games already stored")
+
+
 @tasks.loop(hours=24)
 @logs_errors
 async def daily_check():
     log.info("Running daily game check")
-    await _sync_high_profile()
+    await _sync_safely()
     await _announce_launches()
     await push_watchlist_to_website()
 
@@ -1726,7 +1744,7 @@ async def before_daily_check():
 async def _startup_check():
     """Run sync and overdue announcements in the background on startup."""
     log.info("Running startup game check")
-    await _sync_high_profile()
+    await _sync_safely()
     await _announce_launches(include_overdue=True)
     await push_watchlist_to_website()
     log.info("Startup check complete")
@@ -1947,7 +1965,7 @@ async def _announce_sleeper_hits():
 @logs_errors
 async def weekly_watchlist():
     log.info("Syncing games before weekly watchlist post")
-    await _sync_high_profile()
+    await _sync_safely()
     log.info("Posting weekly watchlist")
     con = sqlite3.connect(DB_PATH)
     channels = con.execute("SELECT channel_id FROM config").fetchall()
@@ -2318,14 +2336,19 @@ def purge_old_lan_samples(now_ts: int) -> int:
 
 @tasks.loop(minutes=LAN_SAMPLE_MINUTES)
 async def lan_tracker():
-    global _lan_events_cache, _lan_events_fetched
     now_ts = int(datetime.now(timezone.utc).timestamp())
+    if LAN_TRACKING and _site_base_url() and WEBSITE_PUSH_KEY:
+        await _lan_tracking_round(now_ts)
     try:
-        purge_old_lan_samples(now_ts)   # runs even with tracking turned off
+        # after the round, so ended events get their final push first; runs
+        # even with tracking turned off
+        purge_old_lan_samples(now_ts)
     except Exception:
         log.exception("LAN sample cleanup failed")
-    if not (LAN_TRACKING and _site_base_url() and WEBSITE_PUSH_KEY):
-        return
+
+
+async def _lan_tracking_round(now_ts: int):
+    global _lan_events_cache, _lan_events_fetched
     try:
         async with aiohttp.ClientSession() as session:
             running = any(e["start"] <= now_ts < e["end"] for e in _lan_events_cache)

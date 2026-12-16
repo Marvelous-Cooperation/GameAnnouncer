@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import time
 
+import aiohttp
 import pytest
 
 import bot
@@ -179,3 +180,66 @@ def test_unwatch_needs_an_exact_name():
 def test_unwatch_matches_a_name_ignoring_case():
     exact, _ = bot.match_watched_game(WATCH, "emberville")
     assert exact["igdb_id"] == 2
+
+
+# ---------- a failed sync doesn't cancel the rest of the round ----------
+
+async def _network_down(*args, **kwargs):
+    raise aiohttp.ClientConnectionError("IGDB unreachable")
+
+
+def test_daily_check_still_announces_when_the_sync_fails(monkeypatch):
+    calls = []
+
+    async def announce(*args, **kwargs):
+        calls.append("announce")
+
+    async def push():
+        calls.append("push")
+
+    monkeypatch.setattr(bot, "_sync_high_profile", _network_down)
+    monkeypatch.setattr(bot, "_announce_launches", announce)
+    monkeypatch.setattr(bot, "push_watchlist_to_website", push)
+    run(bot.daily_check.coro())
+    assert calls == ["announce", "push"]
+
+
+def test_weekly_post_still_goes_out_when_the_sync_fails(monkeypatch):
+    posted = []
+
+    async def post(channel):
+        posted.append(channel)
+
+    async def push():
+        return None
+
+    with _db() as con:
+        con.execute("INSERT INTO config (guild_id, channel_id) VALUES ('1', '42')")
+    monkeypatch.setattr(bot, "_sync_high_profile", _network_down)
+    monkeypatch.setattr(bot, "_post_watchlist", post)
+    monkeypatch.setattr(bot, "push_watchlist_to_website", push)
+    monkeypatch.setattr(bot.bot, "get_channel", lambda cid: f"channel-{cid}")
+    run(bot.weekly_watchlist.coro())
+    assert posted == ["channel-42"]
+
+
+def test_unwatch_can_pick_a_game_by_its_id():
+    exact, _ = bot.match_watched_game(WATCH, "3")
+    assert exact["name"] == "Ananta"
+
+
+def test_samples_are_finalized_before_they_are_purged(monkeypatch):
+    sent = []
+
+    async def ok_push(session, event_id, games):
+        sent.append((event_id, games))
+        return True
+
+    monkeypatch.setattr(bot, "push_lan_activity", ok_push)
+    monkeypatch.setattr(bot, "_lan_events_fetched", NOW + DAY)
+    monkeypatch.setattr(bot, "_lan_events_cache", [])
+    _event(11, NOW - 6 * DAY, NOW - 4 * DAY)     # bot was down for days after this LAN
+    _sample(11, NOW - 5 * DAY)
+    run(bot.lan_tracker.coro())
+    assert sent == [(11, [{"name": "Mech Havoc", "players": 1, "minutes": bot.LAN_SAMPLE_MINUTES}])]
+    assert _samples(11) == 0
